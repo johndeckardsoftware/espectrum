@@ -3,10 +3,10 @@
  *  | ____/ ___||  _ \ ___  ___ | |_ _   _ _ __ ___
  *  |  _| \___ \| |_) / _ \/ __|| __| | | | '_ ` _ \
  *  | |___ ___) |  __/  __/ (__ | |_| |_| | | | | | |
- *  |_____|____/|_|   \___|\___| \__|\__,_|_| |_| |_| 
+ *  |_____|____/|_|   \___|\___| \__|\__,_|_| |_| |_|
  *
  *  Spectrum for ESP32
- *  
+ *
  * Original Author: johndeckardsoftware
  * Original Source: https://github.com/johndeckardsoftware/espectrum
  * Original License: GNU General Public License v3.0
@@ -218,11 +218,15 @@ void emulator_task(void *pvParameters)
     TickType_t xLastWakeTime = xTaskGetTickCount();
     const TickType_t xFrequency = pdMS_TO_TICKS(20);
 
-    uint32_t frame_count = 0;
+    uint32_t loopCount = 0;
+    uint32_t frameCount = 0;
 
-    esp_lcd_touch_point_data_t touch_data[1] = {};
-    uint16_t touchX, touchY;
-    uint8_t points = 0;
+    uint64_t lastTouchTime = esp_timer_get_time();
+    uint64_t currentTouchTime = 0;
+    const uint8_t MAX_POINTS = 5; // to get multiple touches
+    esp_lcd_touch_point_data_t touch_data[MAX_POINTS] = {};
+    uint16_t touchX = 0, touchY = 0;
+    uint8_t touchPoints = 0;
 
     uint16_t raw_beeper_samples[BEEPER_SAMPLES_SIZE];
     spectrum = new ZXSpectrum();
@@ -236,12 +240,28 @@ void emulator_task(void *pvParameters)
     {
         esp_task_wdt_reset();
 
+        // Touch Handling
+        if (loopCount % 2 != 0) { // read touch alternating lcd refresh
+            if (esp_lcd_touch_read_data(touch_handle) == ESP_OK) {
+                esp_err_t err = esp_lcd_touch_get_data(touch_handle, touch_data, &touchPoints, MAX_POINTS);
+                if (err == ESP_OK && touchPoints > 0) {
+                    currentTouchTime = esp_timer_get_time();
+                    if (currentTouchTime > lastTouchTime + (100 * 1000)) { // empiric delay beteen touches
+                        lastTouchTime = currentTouchTime;
+                        touchX = touch_data[0].x; touchY = touch_data[0].y;
+                    }
+                    else {
+                        touchPoints = 0;
+                    }
+                }
+            }
+        }
+
         if (menu_active && current_menu)
         {
-            esp_err_t err = esp_lcd_touch_get_data(touch_handle, touch_data, &points, 1);
-            if (err == ESP_OK && points > 0)
+            if (touchPoints > 0)
             {
-                touchX = touch_data[0].x; touchY = touch_data[0].y;
+                touchPoints = 0;
                 int16_t selectedArea = current_menu->handleTouch(touchX, touchY);
                 if (selectedArea == UI_SCREENSHOT) {
                     screenShot();
@@ -278,10 +298,9 @@ void emulator_task(void *pvParameters)
             uint64_t fullFrameStart = esp_timer_get_time();
 
             // Process raw touchscreen coordinates and forward hits down inside the engine
-            esp_err_t err = esp_lcd_touch_get_data(touch_handle, touch_data, &points, 1);
-            if (err == ESP_OK && points > 0)
+            if (touchPoints > 0)
             {
-                touchX = touch_data[0].x; touchY = touch_data[0].y;
+                touchPoints = 0;
                 vkb->handleTouch(touchX, touchY, true);
                 if (menu_active && current_menu)
                 {
@@ -296,7 +315,7 @@ void emulator_task(void *pvParameters)
                 emu_frame_time_us = esp_timer_get_time() - emu_start_us;
 
                 // Render alternating interlaced intervals ensuring robust 50Hz framework timings
-                if ((frame_count % 2) == 0)
+                if ((frameCount % 2) == 0)
                 {
                     displaySystem.renderSpectrumScreen(spectrum);
                     displaySystem.pushFrameDMA();
@@ -309,9 +328,9 @@ void emulator_task(void *pvParameters)
 
                 uint64_t fullFrameEnd = esp_timer_get_time() - fullFrameStart;
                 mean_frame_time_us = (mean_frame_time_us + fullFrameEnd) / 2;
-                if ((frame_count % 2) == 0) full_frame_time_us = fullFrameEnd;
+                if ((frameCount % 2) == 0) full_frame_time_us = fullFrameEnd;
 
-                if (frame_count % 50 == 0)
+                if (frameCount % 50 == 0)
                 {
                     if (debug_level > 0)
                     {
@@ -319,9 +338,12 @@ void emulator_task(void *pvParameters)
                     }
                 }
 
-                frame_count++;
+                loopCount = frameCount; // sync loopCount and frameCount 
+                frameCount++;
             }
         }
+
+        loopCount++;
         vTaskDelayUntil(&xLastWakeTime, xFrequency);
     }
 }
@@ -550,11 +572,6 @@ extern "C" void app_main(void)
     // Initialize lcd display and audio system
     displaySystem.init();
     audioSystem.init(expander_handle, output_dev);
-
-    if (xTaskCreate(lcd_touch_polling_task, "lcd touch polling", 4096, NULL, 5, NULL) != pdPASS)
-    {
-        ESP_LOGE("TEST", "Failed to create lcd touch polling task");
-    }
 
     vkb = new VirtualKeyboard(displaySystem.getLcdDriver(), vkb2zxkb);
     vkb->init();
